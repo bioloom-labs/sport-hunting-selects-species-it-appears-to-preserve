@@ -221,7 +221,17 @@ rebuilds the merged table from the caches without retrieving anything.
 ## Provenance and reuse
 
 Material under `Hill_2025/` is the work of Hill, Kellner and Belant and is
-redistributed here under the terms of their Zenodo deposit. Everything else in
-this repository is our own. The plotting function behind Fig. 2 is theirs,
-unchanged, so that the comparison uses their calculation rather than a
-reimplementation of it.
+redistributed here under the terms of their Zenodo deposit (reference 2 below).
+Everything else in this repository is our own. The plotting function behind
+Fig. 2 is theirs, unchanged, so that the comparison uses their calculation rather
+than a reimplementation of it. If you use their data or code, please cite both
+references below.
+
+## References
+
+1. Hill, J. E., Kellner, K. F. & Belant, J. L. Sport hunting associated with
+   favourable conservation status of mammals. *Nat. Sustain.* 9, 46–50 (2026).
+   https://doi.org/10.1038/s41893-025-01714-6
+2. Hill, J. E., Kellner, K. F. & Belant, J. L. Sport hunting is associated with
+   favorable conservation status of mammals. Zenodo (2025).
+   https://doi.org/10.5281/zenodo.15837586
