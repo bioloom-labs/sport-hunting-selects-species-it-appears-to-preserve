@@ -1,0 +1,390 @@
+---
+title: Effects of hunting and human use on IUCN status
+date: "`r Sys.Date()`"
+output: html_document
+author: Ken Kellner
+---
+
+# Objectives
+
+For mammals, look at the effects of two key species characteristics:
+
+1. Is the species sport hunted, or not 
+2. Is the species used for human food, or not
+
+on two key conservation metrics:
+
+1. The probability a species is threatened according to the IUCN red list (vulnerable, endangered, critically endangered)
+2. The probability a species' population has a decreasing trend
+
+We fit two separate models (one for each metric).
+We control for species body mass and diet type in each model.
+The models are fit using phylogenetic logistic regression.
+
+# Required packages
+
+```{r}
+library(ape)
+library(phylolm)
+library(ROCR)
+```
+
+# Load data
+
+```{r, echo=FALSE, eval=FALSE}
+if(FALSE){
+  # Subset full set of 1000 trees down to 100 used in analysis
+  set.seed(123)
+  tree <- read.nexus("output.nex")
+  keep <- sample(1:1000, 100, replace=FALSE)
+  tree <- tree[keep]
+  write.nexus(tree, file="trees.nex")
+}
+```
+
+```{r}
+# Species trait data
+dat <- read.csv("SportHuntingDataset_Oct6.csv")
+# Mammal phylogenetic tree
+tree <- read.nexus("trees.nex")
+```
+
+# Process data
+
+```{r}
+# Get scientific name in same format
+dat <- dat[dat$PhylogenyName != "",]
+sci <- dat$PhylogenyName
+sci <- gsub(" ", "_", sci)
+# Assign row names as species names, this is how
+# phyloglm matches the data to the phylo tree
+rownames(dat) <- sci
+
+# Subset rows to species in tree
+dat <- dat[rownames(dat) %in% tree[[1]]$tip.label,,]
+
+# Subset columns
+dat <- dat[,c("populationTrend.x", "redlistCategory.x", "SportHunting",
+              "Food_Human","adult_mass_g","trophic_level", "order")]
+names(dat)[1:2] <- c("populationTrend", "redlistCategory")
+names(dat)[4] <- "HumanFood"
+
+# trophic level is factor
+dat$trophic_level <- factor(dat$trophic_level, levels=c(1,2,3))
+
+# Convert red list to binary
+dat$redlistThreat <- rep(NA, nrow(dat))
+dat$redlistThreat[dat$redlistCategory %in% 
+  c("Critically Endangered", "Endangered", "Vulnerable")] <- 1
+dat$redlistThreat[dat$redlistCategory %in% 
+  c("Least Concern", "Near Threatened")] <- 0
+
+# Convert population trend to binary
+dat$popDecrease <- rep(NA, nrow(dat))
+dat$popDecrease[dat$populationTrend %in%
+  c("Increasing", "Stable")] <- 0
+dat$popDecrease[dat$populationTrend == "Decreasing"] <- 1
+
+# Use log mass
+dat$logMass <- log(as.numeric(dat$adult_mass_g))
+```
+
+# Explore raw data
+
+## Redlist and decrease comparison
+
+```{r}
+table(dat$redlistThreat, dat$popDecrease)
+```
+
+## Plotting function
+
+```{r}
+plot_by_mass <- function(inp, type="redlist", add=FALSE, adjust=0, col='black', ylim=c(0,1), 
+                         xlab="log(Mass) bin", ylab){
+  breaks <- quantile(dat$logMass, c(0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1))
+  mass_cat <- cut(inp$logMass, breaks = breaks)
+
+
+  if(type=="redlist"){
+    p <- aggregate(redlistThreat ~ mass_cat, data = inp, FUN=mean, drop=FALSE)
+    if(missing(ylab)){
+      ylab <- "Proportion species threatened and 95% CI"
+    }
+    n <- table(mass_cat[!is.na(inp$redlistThreat)])
+  } else if(type == "decline"){
+    p <- aggregate(popDecrease ~ mass_cat, data = inp, FUN=mean, drop=FALSE)
+    if(missing(ylab)){
+      ylab <- "Proportion pop decreasing and 95% CI"
+    }
+    n <- table(mass_cat[!is.na(inp$popDecrease)])
+  }
+
+  se <- sqrt(p[,2] * (1-p[,2]) / n)
+  lower <- p[,2] - 1.96*se
+  upper <- p[,2] + 1.96*se
+
+  if(!add){
+    plot(1:length(n)+adjust, p[,2], pch = 19, cex=1.5, col=col,
+      xlim=c(0.5,length(n)+0.5), ylim=ylim, xaxt='n',
+      xlab=xlab, ylab=ylab)
+    axis(1, at=1:length(n), labels=levels(mass_cat))
+  } else {
+    points(1:length(n)+adjust, p[,2], pch = 19, cex=1.5, col=col)
+  }
+  segments(1:length(n)+adjust, lower, 1:length(n)+adjust, upper, col=col)
+  wd <- 0.1
+  for (i in 1:length(n)){
+    segments(i-wd+adjust, lower[i], i+wd+adjust, lower[i], col=col)
+    segments(i-wd+adjust, upper[i], i+wd+adjust, upper[i], col=col)
+  }
+  #for (i in 1:length(n)){
+  #  text(i+adjust, upper[i] + 0.02, n[i], cex=0.8)
+  #}
+}
+```
+
+## Sport hunting vs Mass
+
+```{r, fig.width=10}
+par(mfrow = c(1,2), mar=c(4,4,1,1))
+
+dat_hunt <- dat[dat$SportHunting == 1,]
+plot_by_mass(dat_hunt, adjust=-0.1)
+
+dat_nohunt <- dat[dat$SportHunting == 0,]
+plot_by_mass(dat_nohunt, add=TRUE, adjust=0.1, col='red')
+
+legend('topleft', lty=1, col=c("black", "red"),
+       legend=c("Sport hunting", "No sport hunting"))
+
+plot_by_mass(dat_hunt, type="decline", adjust=-0.1)
+plot_by_mass(dat_nohunt, type = "decline", adjust=0.1, add=TRUE, col='red')
+```
+
+## Human Food vs Mass
+
+```{r, fig.width=10}
+par(mfrow = c(1,2), mar=c(4,4,1,1))
+
+dat_human <- dat[dat$HumanFood == 1,]
+plot_by_mass(dat_human, adjust=-0.1)
+
+dat_nohuman <- dat[dat$HumanFood == 0,]
+plot_by_mass(dat_nohuman, add=TRUE, adjust=0.1, col='red')
+
+legend('topleft', lty=1, col=c("black", "red"),
+       legend=c("Used as human food", "Not used as human food"))
+
+plot_by_mass(dat_human, type="decline", adjust=-0.1)
+plot_by_mass(dat_nohuman, type = "decline", adjust=0.1, add=TRUE, col='red')
+```
+
+## Interaction of Sport Hunting and Human Food
+
+### Red list status
+
+```{r, fig.width=10}
+par(mfrow=c(1,1))
+dat_hunt_food <- dat[dat$SportHunting == 1 & dat$HumanFood == 1,]
+dat_hunt_nofood <- dat[dat$SportHunting == 1 & dat$HumanFood == 0,]
+dat_nohunt_food <- dat[dat$SportHunting == 0 & dat$HumanFood == 1,]
+dat_nohunt_nofood <- dat[dat$SportHunting == 0 & dat$HumanFood == 0,]
+plot_by_mass(dat_hunt_food, adjust=-0.2)
+plot_by_mass(dat_hunt_nofood, add=TRUE, adjust=-0.1, col='blue')
+plot_by_mass(dat_nohunt_food, add=TRUE, adjust=0.1, col='purple')
+plot_by_mass(dat_nohunt_nofood, add=TRUE, adjust=0.2, col='red')
+
+legend('topleft', lty=1, col=c("black", "blue", "purple", "red"),
+       legend=c("Sport hunting + food", "Sport hunting only", "Food only", "Neither"))
+
+```
+
+### Population decreasing
+
+```{r, fig.width=10}
+dat_hunt_food <- dat[dat$SportHunting == 1 & dat$HumanFood == 1,]
+dat_hunt_nofood <- dat[dat$SportHunting == 1 & dat$HumanFood == 0,]
+dat_nohunt_food <- dat[dat$SportHunting == 0 & dat$HumanFood == 1,]
+dat_nohunt_nofood <- dat[dat$SportHunting == 0 & dat$HumanFood == 0,]
+plot_by_mass(dat_hunt_food, type = 'decline', adjust=-0.2)
+plot_by_mass(dat_hunt_nofood, add=TRUE, type = 'decline', adjust=-0.1, col='blue')
+plot_by_mass(dat_nohunt_food, add=TRUE, type = 'decline', adjust=0.1, col='purple')
+plot_by_mass(dat_nohunt_nofood, add=TRUE, type = 'decline', adjust=0.2, col='red')
+
+legend('topleft', lty=1, col=c("black", "blue", "purple", "red"),
+       legend=c("Sport hunting + food", "Sport hunting only", "Food only", "Neither"))
+```
+
+## Trophic level vs Mass
+
+```{r, fig.width=10}
+par(mfrow = c(1,2), mar=c(4,4,1,1))
+
+dat_1 <- dat[dat$trophic_level == 1,]
+plot_by_mass(dat_1, adjust=-0.1)
+
+dat_2 <- dat[dat$trophic_level == 2,]
+plot_by_mass(dat_2, add=TRUE, col='red')
+
+dat_3 <- dat[dat$trophic_level == 3,]
+plot_by_mass(dat_3, add=TRUE, adjust=0.1, col='blue')
+
+legend('topleft', lty=1, col=c("black", "red", "blue"),
+       legend=c("Herbivore", "Omnivore", "Carnivore"))
+
+plot_by_mass(dat_1, type="decline", adjust=-0.1)
+plot_by_mass(dat_2, type="decline", add=TRUE, col='red')
+plot_by_mass(dat_3, type="decline", add=TRUE, adjust=0.1, col='blue')
+```
+
+## Combined Figure 1
+
+```{r, fig.height=7, fig.width=7}
+fig1 <- function(){
+  par(mfrow=c(2,2), mar=c(4,4,1,1))
+  plot_by_mass(dat_nohunt, adjust=0.1, col='black', xlab="")
+  plot_by_mass(dat_hunt,  add=TRUE, adjust=-0.1, col='red')
+  legend('topright', lty=1, col=c("black", "red"),
+        legend=c("No sport hunting", "Sport hunting"))
+
+  plot_by_mass(dat_nohunt, type = "decline", adjust=0.1,  col='black',
+              xlab="")
+  plot_by_mass(dat_hunt, type="decline", add=TRUE, adjust=-0.1, col='red')
+
+  plot_by_mass(dat_nohuman, adjust=0.1, col='black',
+              xlab="", )
+  plot_by_mass(dat_human, adjust=-0.1, add=TRUE, col='blue')
+
+  legend('topleft', lty=1, col=c("black", "blue"),
+        legend=c("Not used as human food", "Used as human food"))
+
+  plot_by_mass(dat_nohuman, type = "decline", adjust=0.1, col='black',
+              xlab="")
+  plot_by_mass(dat_human, type="decline", adjust=-0.1, col='blue', add=TRUE)
+  mtext("log(Mass) bin", side=1, at=-2, line=2.5)
+  mtext("log(Mass) bin", side=1, at=-2, line=-18.5)
+}
+
+fig1()
+
+tiff("Figure_1.tiff", height=7, width=7, units='in', res=300, compression='lzw')
+fig1()
+dev.off()
+```
+
+# Fit phylo logistic regression model
+
+Function to fit model with a bootstrap.
+There's an "outer" bootstrap where each replicate uses a randomly sampled phylogenetic tree, and then an "inner" number of bootstrap samples generated for the model fit with that specific tree.
+These samples are then combined to generate the full set of bootstrap samples.
+
+Trophic levels are 1 = herbivore, 2 = omnivore, 3 = carnivore.
+
+```{r}
+run_bootstrap <- function(formula, data, phy, inner = 5, outer = 5){
+  # Sample some trees
+  tree_ind <- sample(1:length(phy), outer, replace=FALSE)
+  # Fit model to each tree and bootstrap
+  fits <- lapply(1:outer, function(i){
+    suppressWarnings(
+    phyloglm(formula, data = data, phy = phy[[tree_ind[i]]], boot = inner,
+             full.matrix = TRUE, btol = 30)
+    )
+  })
+  # Combine all bootstrap samples
+  mat <- lapply(fits, function(x) x$bootstrap)
+  do.call(rbind, mat)
+}
+```
+
+## Red list status
+
+```{r}
+# Remove entries with missing response
+dat_redlist <- dat[!is.na(dat$redlistThreat),]
+
+# Sample size
+nrow(dat_redlist)
+
+# Run bootstrap analysis
+set.seed(123)
+fit_redlist <- run_bootstrap(redlistThreat ~ SportHunting + HumanFood + 
+                             trophic_level + scale(logMass),
+                             data = dat_redlist, phy = tree, inner = 50, outer = 100)
+
+# Summarize output
+sumtab_redlist <- data.frame(estimate = colMeans(fit_redlist),
+           lower = apply(fit_redlist, 2, quantile, 0.025),
+           upper = apply(fit_redlist, 2, quantile, 0.975))
+
+print(sumtab_redlist, digits=1)
+```
+
+Model predictive accuracy:
+
+```{r}
+X_redlist <- model.matrix(redlistThreat ~ SportHunting + HumanFood + trophic_level + 
+                          scale(logMass),
+                          data = dat_redlist)
+fitted_redlist <- plogis(X_redlist %*% sumtab_redlist$estimate[-nrow(sumtab_redlist)])
+
+# ROC curve
+pred <- prediction(fitted_redlist, dat_redlist$redlistThreat)
+perf <- performance(pred, "tpr", "fpr")
+plot(perf, avg="threshold")
+abline(a=0, b=1)
+
+# AUC
+auc <- performance(pred, "auc")
+attributes(auc)$y.values[[1]]
+```
+
+
+## Population decreasing
+
+```{r}
+# Remove entries with missing response
+dat_popdec <- dat[!is.na(dat$popDecrease),]
+
+# Sample size
+nrow(dat_popdec)
+
+# Run bootstrap analysis
+set.seed(123)
+fit_popdec <- run_bootstrap(popDecrease ~ SportHunting + HumanFood + 
+                            trophic_level + scale(logMass), 
+                            data = dat_popdec, phy = tree, inner = 50, outer = 100)
+
+# Summarize output
+sumtab_popdec <- data.frame(estimate = colMeans(fit_popdec),
+           lower = apply(fit_popdec, 2, quantile, 0.025),
+           upper = apply(fit_popdec, 2, quantile, 0.975))
+
+round(sumtab_popdec, 2)
+```
+
+Model predictive accuracy:
+
+```{r}
+X_popdec <- model.matrix(popDecrease ~ SportHunting + HumanFood + trophic_level + 
+                          scale(logMass),
+                          data = dat_popdec)
+fitted_popdec <- plogis(X_popdec %*% sumtab_popdec$estimate[-nrow(sumtab_popdec)])
+
+# ROC curve
+pred <- prediction(fitted_popdec, dat_popdec$popDecrease)
+perf <- performance(pred, "tpr", "fpr")
+plot(perf, avg="threshold")
+abline(a=0, b=1)
+
+# AUC
+auc <- performance(pred, "auc")
+attributes(auc)$y.values[[1]]
+```
+
+# Session Information
+
+```{r}
+sessionInfo()
+```

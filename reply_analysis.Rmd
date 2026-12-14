@@ -1,0 +1,838 @@
+---
+title: Documentation, range size and the sport hunting association
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# Objectives
+
+Hill et al. report that sport hunted mammals are less likely to be threatened and
+less likely to have decreasing populations.
+We ask how much of that association survives once we control for how widespread and
+how well recorded a species is.
+
+We use the same two responses as the original analysis:
+
+1. The probability a species is threatened according to the IUCN red list (vulnerable, endangered, critically endangered)
+2. The probability a species' population has a decreasing trend
+
+and the same baseline covariates (sport hunting, human food use, trophic level, body mass),
+fit by phylogenetic logistic regression with the same bootstrap.
+To the baseline we add six occurrence and documentation covariates, one at a time and then together:
+GBIF records, GBIF datasets, GBIF countries, OpenAlex papers, Wikipedia views and geographic range size.
+
+We also refit the original Figure 1 using "use as clothing" in place of sport hunting.
+
+```{r setup-packages}
+library(ape)
+library(phylolm)
+library(ROCR)
+library(knitr)
+```
+
+```{r setup-knitr, include=FALSE}
+knitr::opts_chunk$set(fig.path = "figures/", dev = "png", dpi = 300)
+if(!dir.exists("models")) dir.create("models")
+```
+
+# Load data
+
+```{r load-data}
+# Species trait data with the occurrence and documentation columns merged on
+dat <- read.csv("data/SportHuntingDataset_with_external.csv")
+# Mammal phylogenetic tree
+tree <- read.nexus("Hill_2025/trees.nex")
+```
+
+# Process data
+
+Processed exactly as in the original analysis, with the six additional covariates
+log transformed at the end.
+
+```{r process-data}
+# Get scientific name in same format
+dat <- dat[dat$PhylogenyName != "",]
+sci <- dat$PhylogenyName
+sci <- gsub(" ", "_", sci)
+# Assign row names as species names, this is how
+# phyloglm matches the data to the phylo tree
+rownames(dat) <- sci
+
+# Subset rows to species in tree
+dat <- dat[rownames(dat) %in% tree[[1]]$tip.label,,]
+
+names(dat)[names(dat) == "populationTrend.x"] <- "populationTrend"
+names(dat)[names(dat) == "redlistCategory.x"] <- "redlistCategory"
+names(dat)[names(dat) == "Food_Human"] <- "HumanFood"
+
+# trophic level is factor
+dat$trophic_level <- factor(dat$trophic_level, levels=c(1,2,3))
+
+# Convert red list to binary
+dat$redlistThreat <- rep(NA, nrow(dat))
+dat$redlistThreat[dat$redlistCategory %in%
+  c("Critically Endangered", "Endangered", "Vulnerable")] <- 1
+dat$redlistThreat[dat$redlistCategory %in%
+  c("Least Concern", "Near Threatened")] <- 0
+
+# Convert population trend to binary
+dat$popDecrease <- rep(NA, nrow(dat))
+dat$popDecrease[dat$populationTrend %in%
+  c("Increasing", "Stable")] <- 0
+dat$popDecrease[dat$populationTrend == "Decreasing"] <- 1
+
+# Use log mass
+dat$logMass <- log(as.numeric(dat$adult_mass_g))
+
+# Occurrence, documentation and range covariates are heavily right skewed
+dat$log_gbif <- log1p(dat$gbif_count)
+dat$log_wiki <- log1p(dat$wiki_views_annual)
+dat$log_papers <- log1p(dat$openalex_papers)
+dat$log_area <- log1p(dat$area_km2)
+dat$log_n_datasets <- log1p(dat$gbif_n_datasets)
+dat$log_n_countries <- log1p(dat$gbif_n_countries)
+
+nrow(dat)
+```
+
+The six covariates and the labels used for them throughout.
+
+```{r panel-label-fn}
+# Panel letter, set out above and to the left of the plot box. The offset is a
+# fraction of the axis range so it holds whatever the scale.
+panel_label <- function(lab){
+  usr <- par("usr")
+  mtext(lab, side=3, line=1.1, adj=0, font=2, cex=1.2,
+        at=usr[1] - diff(usr[1:2]) * 0.025)
+}
+```
+
+```{r covariate-labels}
+covs <- c(gbif_count = "GBIF records",
+          wiki_views_annual = "Wikipedia views",
+          openalex_papers = "OpenAlex papers",
+          gbif_n_datasets = "GBIF datasets",
+          gbif_n_countries = "GBIF countries",
+          area_km2 = "Range size")
+```
+
+# Explore raw data
+
+## Violin plotting functions
+
+One violin is a kernel density of the log transformed covariate, reflected about a
+vertical axis, with the interquartile box and median drawn on top.
+Densities are bounded by the range of the data so the violins are not smoothed
+below zero.
+
+```{r violin-helpers}
+add_violin <- function(v, at, col, width=0.4){
+  d <- density(v, from=min(v), to=max(v))
+  w <- width * d$y / max(d$y)
+  polygon(c(at + w, rev(at - w)), c(d$x, rev(d$x)), col=col, border='black')
+  qs <- quantile(v, c(0.25, 0.5, 0.75))
+  rect(at - 0.05, qs[1], at + 0.05, qs[3], col='white', border='black')
+  segments(at - 0.13, qs[2], at + 0.13, qs[2], lwd=2)
+}
+
+# Significance stars for a two group comparison
+mw_stars <- function(a, b){
+  p <- wilcox.test(a, b)$p.value
+  if(p < 0.001) return("***")
+  if(p < 0.01) return("**")
+  if(p < 0.05) return("*")
+  "n.s."
+}
+```
+
+The panel function draws one covariate split by a two level grouping factor.
+Missing counts are treated as zero, which affects the ~3% of species with no GBIF match.
+
+```{r violin-panel}
+violin_panel <- function(col, label, grp, cols, is_range=FALSE){
+  raw <- suppressWarnings(as.numeric(dat[[col]]))
+  raw[is.na(raw)] <- 0
+  val <- log1p(pmax(raw, 0))
+  keep <- !is.na(grp)
+  val <- val[keep]
+  g <- droplevels(grp[keep])
+  lv <- levels(g)
+
+  if(is_range){
+    raw_br <- c(0, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8)
+    br_labs <- c("0", "1k", "10k", "100k", "1M", "10M", "100M")
+    ylab <- expression(km^2)
+  } else {
+    raw_br <- c(0, 1, 10, 100, 1e3, 1e4, 1e5, 1e6, 1e7)
+    br_labs <- c("0", "1", "10", "100", "1k", "10k", "100k", "1M", "10M")
+    ylab <- "Count"
+  }
+  ok <- log1p(raw_br) <= max(val) * 1.1
+
+  plot(1, type='n', xlim=c(0.5, length(lv) + 0.5), ylim=range(val),
+       xaxt='n', yaxt='n', xlab="", ylab=ylab,
+       main=paste0(label, "\n", mw_stars(val[g == lv[2]], val[g == lv[1]])))
+  for(i in 1:length(lv)) add_violin(val[g == lv[i]], i, cols[i])
+  axis(1, at=1:length(lv),
+       labels=paste0(lv, "\n(n=", as.integer(table(g)), ")"), padj=0.5)
+  axis(2, at=log1p(raw_br[ok]), labels=br_labs[ok], las=1)
+}
+
+violin_figure <- function(grp, cols, main){
+  par(mfrow=c(2,3), mar=c(4,4.5,3.5,1), oma=c(0,0,2.5,0))
+  for(i in 1:length(covs)){
+    violin_panel(names(covs)[i], covs[i], grp, cols,
+                 is_range = names(covs)[i] == "area_km2")
+    panel_label(letters[i])
+  }
+  mtext(main, outer=TRUE, font=2, cex=1.1)
+}
+```
+
+## Covariates by sport hunting status
+
+```{r fig-covariates-hunting, fig.width=11, fig.height=8}
+grp_hunt <- factor(ifelse(dat$SportHunting == 1, "SH", "NSH"),
+                   levels=c("NSH", "SH"))
+violin_figure(grp_hunt, c("grey70", "red"),
+              "Occurrence, documentation and range by sport hunting status")
+```
+
+Sport hunted species are recorded, studied and viewed far more often than
+non hunted species, and range over a larger area.
+
+## Median of each covariate by sport hunting status
+
+```{r table-medians-hunting}
+median_table <- do.call(rbind, lapply(names(covs), function(v){
+  x <- suppressWarnings(as.numeric(dat[[v]]))
+  h <- dat$SportHunting == 1
+  data.frame(Covariate = unname(covs[v]),
+             `Sport hunted` = median(x[h], na.rm=TRUE),
+             `Not sport hunted` = median(x[!h], na.rm=TRUE),
+             p = format.pval(wilcox.test(x[h], x[!h])$p.value, digits=3, eps=1e-16),
+             check.names = FALSE)
+}))
+kable(median_table, row.names=FALSE, digits=0, format.args=list(big.mark=","),
+      caption=paste("Median of each covariate for species hunted for sport and for",
+                    "all other species, with a two sided Mann-Whitney test."))
+```
+
+
+## Covariates by red list status
+
+```{r fig-covariates-redlist, fig.width=11, fig.height=8}
+grp_threat <- factor(ifelse(dat$redlistThreat == 1, "Threatened",
+                     ifelse(dat$redlistThreat == 0, "Not threatened", NA)),
+                     levels=c("Not threatened", "Threatened"))
+violin_figure(grp_threat, c("grey70", "red"),
+              "Occurrence, documentation and range by red list status")
+```
+
+## Covariates by population trend
+
+```{r fig-covariates-poptrend, fig.width=11, fig.height=8}
+grp_pd <- factor(ifelse(dat$popDecrease == 1, "Decreasing",
+                 ifelse(dat$popDecrease == 0, "Stable/increasing", NA)),
+                 levels=c("Stable/increasing", "Decreasing"))
+violin_figure(grp_pd, c("grey70", "red"),
+              "Occurrence, documentation and range by population trend")
+```
+
+## Correlation heatmap
+
+```{r fig-correlation-heatmap, fig.width=8, fig.height=8}
+cor_vars <- dat[, c("SportHunting", "Clothing", "HumanFood",
+                    "redlistThreat", "popDecrease",
+                    "log_gbif", "log_wiki", "log_papers",
+                    "log_n_datasets", "log_n_countries", "log_area")]
+colnames(cor_vars) <- c("Sport hunting", "Clothing", "Human food",
+                        "Threatened", "Pop decreasing",
+                        "log GBIF", "log Wiki", "log papers",
+                        "log datasets", "log countries", "log area")
+cm <- cor(cor_vars, use="pairwise.complete.obs")
+
+# Blank the lower triangle and flip the columns so row 1 is drawn at the top
+p <- ncol(cm)
+zz <- cm
+zz[lower.tri(zz)] <- NA
+
+par(mar=c(3, 8, 8, 3), oma=c(0, 0, 2.5, 0))
+pal <- colorRampPalette(c("#4575b4", "white", "#d73027"))(200)
+image(1:p, 1:p, zz[, p:1], col=pal, breaks=seq(-1, 1, length.out=201),
+      axes=FALSE, xlab="", ylab="")
+axis(3, at=1:p, labels=colnames(cm), las=2, tick=FALSE)
+axis(2, at=p:1, labels=colnames(cm), las=1, tick=FALSE)
+for(i in 1:p){
+  for(j in 1:p){
+    if(!is.na(zz[i, j])) text(i, p + 1 - j, sprintf("%.2f", cm[i, j]), cex=0.65)
+  }
+}
+mtext("Pairwise Pearson correlations", outer=TRUE, font=2, cex=1.1)
+```
+
+Sport hunting is positively correlated with every occurrence and documentation
+covariate, while being threatened or decreasing is negatively correlated with most
+of them.
+The covariates are strongly correlated with each other, so they largely describe a
+single axis rather than six independent controls.
+
+# Reproducing Figure 1 with clothing
+
+Sport hunting and use as clothing are close to independent, so the two uses pick
+out largely different species.
+
+```{r table-use-overlap}
+overlap_tab <- table(`Sport hunting` = dat$SportHunting, Clothing = dat$Clothing)
+phi <- suppressWarnings(
+  sqrt(chisq.test(overlap_tab, correct = FALSE)$statistic / sum(overlap_tab)))
+data.frame(`Sport hunted` = sum(dat$SportHunting == 1, na.rm=TRUE),
+           `Used as clothing` = sum(dat$Clothing == 1, na.rm=TRUE),
+           Both = sum(dat$SportHunting == 1 & dat$Clothing == 1, na.rm=TRUE),
+           phi = round(unname(phi), 3), check.names = FALSE)
+```
+
+
+
+The original Figure 1 bins species by body mass and plots the proportion threatened
+and the proportion decreasing, split by use.
+This is the original plotting function, unchanged.
+
+```{r plot-by-mass-fn}
+plot_by_mass <- function(inp, type="redlist", add=FALSE, adjust=0, col='black', ylim=c(0,1),
+                         xlab="log(Mass) bin", ylab){
+  breaks <- quantile(dat$logMass, c(0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1))
+  mass_cat <- cut(inp$logMass, breaks = breaks)
+
+  if(type=="redlist"){
+    p <- aggregate(redlistThreat ~ mass_cat, data = inp, FUN=mean, drop=FALSE)
+    if(missing(ylab)){
+      ylab <- "Proportion species threatened and 95% CI"
+    }
+    n <- table(mass_cat[!is.na(inp$redlistThreat)])
+  } else if(type == "decline"){
+    p <- aggregate(popDecrease ~ mass_cat, data = inp, FUN=mean, drop=FALSE)
+    if(missing(ylab)){
+      ylab <- "Proportion pop decreasing and 95% CI"
+    }
+    n <- table(mass_cat[!is.na(inp$popDecrease)])
+  }
+
+  se <- sqrt(p[,2] * (1-p[,2]) / n)
+  lower <- p[,2] - 1.96*se
+  upper <- p[,2] + 1.96*se
+
+  if(!add){
+    plot(1:length(n)+adjust, p[,2], pch = 19, cex=1.5, col=col,
+      xlim=c(0.5,length(n)+0.5), ylim=ylim, xaxt='n',
+      xlab=xlab, ylab=ylab)
+    axis(1, at=1:length(n), labels=levels(mass_cat))
+  } else {
+    points(1:length(n)+adjust, p[,2], pch = 19, cex=1.5, col=col)
+  }
+  segments(1:length(n)+adjust, lower, 1:length(n)+adjust, upper, col=col)
+  wd <- 0.1
+  for (i in 1:length(n)){
+    segments(i-wd+adjust, lower[i], i+wd+adjust, lower[i], col=col)
+    segments(i-wd+adjust, upper[i], i+wd+adjust, upper[i], col=col)
+  }
+}
+```
+
+Panels a and b are the sport hunting comparison from the original Figure 1.
+Panels c and d repeat it with use as clothing, a use that is not proposed as a
+conservation measure.
+
+```{r fig-clothing, fig.height=8, fig.width=8}
+dat_hunt <- dat[dat$SportHunting == 1,]
+dat_nohunt <- dat[dat$SportHunting == 0,]
+dat_cloth <- dat[dat$Clothing == 1,]
+dat_nocloth <- dat[dat$Clothing == 0,]
+
+# Axis titles are passed in rather than edited in the function, which stays as
+# published. las=2 sets the y tick labels horizontal and turns the bin labels
+# vertical so that all ten fit; the x title is then placed below them by hand.
+ylab_threat <- "Proportion of threatened species"
+ylab_decline <- "Proportion of species with\ndeclining population trend"
+xlab_mass <- "Body mass, ln(g)"
+# panel_label uses mtext, which follows las, so draw the letters upright
+label_upright <- function(lab){ op <- par(las=0); panel_label(lab); par(op) }
+
+par(mfrow=c(2,2), mar=c(6.5,5.5,3,1), las=2, cex.axis=0.8)
+
+plot_by_mass(dat_nohunt, adjust=0.1, col='black', xlab="", ylab=ylab_threat)
+plot_by_mass(dat_hunt, add=TRUE, adjust=-0.1, col='red')
+legend('topleft', lty=1, pch=19, col=c("black", "red"),
+       legend=c("Not sport hunted", "Sport hunted"))
+label_upright("a")
+
+plot_by_mass(dat_nohunt, type="decline", adjust=0.1, col='black', xlab="",
+             ylab=ylab_decline)
+plot_by_mass(dat_hunt, type="decline", add=TRUE, adjust=-0.1, col='red')
+label_upright("b")
+
+plot_by_mass(dat_nocloth, adjust=0.1, col='black', xlab="", ylab=ylab_threat)
+plot_by_mass(dat_cloth, add=TRUE, adjust=-0.1, col='blue')
+legend('topleft', lty=1, pch=19, col=c("black", "blue"),
+       legend=c("Not used for clothing", "Used for clothing"))
+mtext(xlab_mass, side=1, line=5.2, las=0, cex=par("cex"))
+label_upright("c")
+
+plot_by_mass(dat_nocloth, type="decline", adjust=0.1, col='black', xlab="",
+             ylab=ylab_decline)
+plot_by_mass(dat_cloth, type="decline", add=TRUE, adjust=-0.1, col='blue')
+mtext(xlab_mass, side=1, line=5.2, las=0, cex=par("cex"))
+label_upright("d")
+```
+
+# Fit phylo logistic regression models
+
+Function to fit model with a bootstrap.
+There's an "outer" bootstrap where each replicate uses a randomly sampled phylogenetic tree, and then an "inner" number of bootstrap samples generated for the model fit with that specific tree.
+These samples are then combined to generate the full set of bootstrap samples.
+
+Trophic levels are 1 = herbivore, 2 = omnivore, 3 = carnivore.
+
+```{r run-bootstrap-fn}
+run_bootstrap <- function(formula, data, phy, inner = 5, outer = 5){
+  # Sample some trees
+  tree_ind <- sample(1:length(phy), outer, replace=FALSE)
+  # Fit model to each tree and bootstrap
+  fits <- lapply(1:outer, function(i){
+    suppressWarnings(
+    phyloglm(formula, data = data, phy = phy[[tree_ind[i]]], boot = inner,
+             full.matrix = TRUE, btol = 30)
+    )
+  })
+  # Combine all bootstrap samples
+  mat <- lapply(fits, function(x) x$bootstrap)
+  do.call(rbind, mat)
+}
+```
+
+Fitting all sixteen models takes a few hours, so the bootstrap samples are written to
+`models/` and reused if already present.
+The specifications and seed match the original analysis, so cached samples from an
+earlier run are identical to a fresh one.
+
+```{r cached-bootstrap-fn}
+cached_bootstrap <- function(file, formula, data, phy, inner = 50, outer = 100){
+  if(file.exists(file)){
+    as.matrix(read.csv(file, check.names = FALSE))
+  } else {
+    mat <- run_bootstrap(formula, data, phy, inner = inner, outer = outer)
+    write.csv(mat, file, row.names = FALSE)
+    mat
+  }
+}
+
+# Summarize bootstrap draws into an estimate and 95% interval
+summarise_boot <- function(boot_mat){
+  data.frame(estimate = colMeans(boot_mat),
+             lower = apply(boot_mat, 2, quantile, 0.025),
+             upper = apply(boot_mat, 2, quantile, 0.975))
+}
+```
+
+Model A is the original specification.
+Models B to G add one covariate each and model H adds all six.
+
+```{r model-specs}
+baseline <- "SportHunting + HumanFood + trophic_level + scale(logMass)"
+added <- list(A = NULL,
+              B = "scale(log_gbif)",
+              C = "scale(log_wiki)",
+              D = "scale(log_papers)",
+              E = "scale(log_n_datasets)",
+              F = "scale(log_n_countries)",
+              G = "scale(log_area)",
+              H = c("scale(log_gbif)", "scale(log_wiki)", "scale(log_papers)",
+                    "scale(log_n_datasets)", "scale(log_n_countries)",
+                    "scale(log_area)"))
+
+added_labels <- c(A = "original specification",
+                  B = "+ log GBIF records",
+                  C = "+ log Wikipedia views",
+                  D = "+ log OpenAlex papers",
+                  E = "+ log GBIF datasets",
+                  F = "+ log GBIF countries",
+                  G = "+ log range size",
+                  H = "+ all six")
+
+# Columns each model needs a complete case on
+needs <- list(A = character(0),
+              B = "log_gbif", C = "log_wiki", D = "log_papers",
+              E = "log_n_datasets", F = "log_n_countries", G = "log_area",
+              H = c("log_gbif", "log_wiki", "log_papers",
+                    "log_n_datasets", "log_n_countries", "log_area"))
+
+model_formula <- function(response, m){
+  rhs <- paste(c(baseline, added[[m]]), collapse=" + ")
+  as.formula(paste(response, "~", rhs))
+}
+
+model_data <- function(response, m){
+  ok <- !is.na(dat[[response]])
+  for(v in needs[[m]]) ok <- ok & !is.na(dat[[v]])
+  dat[ok,]
+}
+```
+
+## Model specifications
+
+```{r table-model-specs}
+spec_tab <- data.frame(
+  Model = names(added),
+  `Covariates added to the original baseline` = unname(added_labels),
+  n_redlist = sapply(names(added), function(m) nrow(model_data("redlistThreat", m))),
+  n_popdec = sapply(names(added), function(m) nrow(model_data("popDecrease", m))),
+  check.names = FALSE)
+
+kable(spec_tab, row.names=FALSE,
+      col.names=c("Model", "Covariates added to the original baseline",
+                  "n (red list)", "n (pop trend)"),
+      caption=paste("Model specifications. Every model contains the original baseline",
+                    "of sport hunting, human food use, trophic level and log body mass.",
+                    "Sample sizes differ between models because the added covariates",
+                    "have missing values."))
+```
+
+## Fit
+
+```{r fit-models}
+responses <- c(redlistThreat = "redlist", popDecrease = "popdec")
+
+boots <- list()
+sumtabs <- list()
+for(response in names(responses)){
+  for(m in names(added)){
+    key <- paste(response, m, sep="_")
+    set.seed(123)
+    boots[[key]] <- cached_bootstrap(
+      file.path("models", paste0("bootstrap_", m, "_", responses[response], ".csv")),
+      model_formula(response, m), data = model_data(response, m), phy = tree,
+      inner = 50, outer = 100)
+    sumtabs[[key]] <- summarise_boot(boots[[key]])
+  }
+}
+```
+
+Original specification, red list status:
+
+```{r print-redlist-A}
+round(sumtabs[["redlistThreat_A"]], 2)
+```
+
+Original specification, population decreasing:
+
+```{r print-popdec-A}
+round(sumtabs[["popDecrease_A"]], 2)
+```
+
+## Sample restriction check
+
+Each added measure can only be used for species that have it, so the fuller models
+are fitted to fewer species and part of the change in the coefficient could in
+principle come from the change in sample rather than from the added covariates.
+Refitting the published specification, unchanged, to only the species retained by
+model H separates the two: the specification is held fixed and only the sample
+differs.
+
+```{r table-sample-restriction}
+sample_check <- do.call(rbind, lapply(names(responses), function(response){
+  set.seed(123)
+  bAH <- cached_bootstrap(
+    file.path("models", paste0("bootstrap_AonH_", responses[response], ".csv")),
+    model_formula(response, "A"), data = model_data(response, "H"),
+    phy = tree, inner = 50, outer = 100)
+  bA <- sumtabs[[paste(response, "A", sep="_")]]["SportHunting", "estimate"]
+  s <- summarise_boot(bAH)["SportHunting",]
+  data.frame(Response = response,
+             `n (A)` = nrow(model_data(response, "A")),
+             `n (H)` = nrow(model_data(response, "H")),
+             `A, own sample` = sprintf("%.3f", bA),
+             `A, H sample` = sprintf("%.3f (%.3f, %.3f)", s$estimate, s$lower, s$upper),
+             Shift = sprintf("%+.1f%%", 100 * (abs(bA) - abs(s$estimate)) / abs(bA)),
+             check.names = FALSE)
+}))
+kable(sample_check, row.names=FALSE,
+      caption=paste("The published specification refitted to the species retained by",
+                    "model H. Shift uses the same convention as shrinkage elsewhere, so",
+                    "a positive value means the coefficient moved toward zero and a",
+                    "negative value means it moved away from zero."))
+```
+
+## Collinearity check
+
+The six added covariates are strongly correlated with each other, which could widen
+the sport hunting interval in model H without the coefficient itself changing.
+Variance inflation factors are computed from the model H design matrix, using the
+generalised form for trophic level since it has two columns.
+GVIF^(1/2df) is the factor by which the standard error is inflated.
+
+```{r table-vif}
+# Generalised VIF for the block of design matrix columns belonging to one term
+gvif <- function(X, cols){
+  R <- cor(X)
+  others <- setdiff(seq_len(ncol(X)), cols)
+  det(R[cols, cols, drop=FALSE]) * det(R[others, others, drop=FALSE]) / det(R)
+}
+
+vif_table <- function(response, m){
+  mm <- model.matrix(model_formula(response, m), model_data(response, m))
+  asg <- attr(mm, "assign")[-1]
+  X <- mm[, -1]
+  labs <- attr(terms(model_formula(response, m)), "term.labels")
+  do.call(rbind, lapply(unique(asg), function(k){
+    cols <- which(asg == k)
+    g <- gvif(X, cols)
+    data.frame(Term = labs[k], GVIF = g, `GVIF^(1/2df)` = g^(1 / (2 * length(cols))),
+               check.names = FALSE)
+  }))
+}
+
+vif_H <- merge(vif_table("redlistThreat", "H"), vif_table("popDecrease", "H"),
+               by = "Term", sort = FALSE, suffixes = c(" (red list)", " (pop trend)"))
+kable(vif_H, row.names=FALSE, digits=2,
+      caption=paste("Variance inflation factors for model H. Sport hunting in the",
+                    "original specification, on its own sample, has a VIF of",
+                    sprintf("%.2f (red list) and %.2f (pop trend).",
+                            vif_table("redlistThreat", "A")$GVIF[1],
+                            vif_table("popDecrease", "A")$GVIF[1])))
+```
+
+
+
+# Model predictive accuracy
+
+AUC is computed from every bootstrap draw, not only from the mean coefficients, so
+each AUC carries a 95% interval.
+The rank based form below is the same quantity ROCR reports, and because the logistic
+link is monotonic it can be evaluated on the linear predictor directly.
+
+```{r auc-draws}
+auc_rank <- function(fit, y){
+  n1 <- sum(y == 1)
+  n0 <- sum(y == 0)
+  (sum(rank(fit)[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0)
+}
+
+model_matrix <- function(response, m){
+  d <- model_data(response, m)
+  model.matrix(model_formula(response, m), data = d)
+}
+
+# Drop alpha and put the coefficient columns in model matrix order. Matching on
+# name rather than position matters because a cached file written by an earlier
+# run may list the added covariates in a different order.
+coef_draws <- function(boot_mat, X){
+  B <- boot_mat[, colnames(boot_mat) != "alpha", drop=FALSE]
+  if(!setequal(colnames(B), colnames(X))){
+    stop("bootstrap columns do not match the model matrix")
+  }
+  B[, colnames(X), drop=FALSE]
+}
+
+auc_draws <- function(boot_mat, X, y){
+  B <- coef_draws(boot_mat, X)
+  apply(B, 1, function(b) auc_rank(as.numeric(X %*% b), y))
+}
+
+aucs <- list()
+for(response in names(responses)){
+  for(m in names(added)){
+    key <- paste(response, m, sep="_")
+    aucs[[key]] <- auc_draws(boots[[key]], model_matrix(response, m),
+                             model_data(response, m)[[response]])
+  }
+}
+```
+
+## ROC, original specification
+
+Curves are drawn from the mean bootstrap coefficients, as in the original analysis.
+
+```{r fitted-mean-fn}
+fitted_mean <- function(response, m){
+  X <- model_matrix(response, m)
+  plogis(X %*% colMeans(coef_draws(boots[[paste(response, m, sep="_")]], X)))
+}
+```
+
+```{r fig-roc-redlist, fig.width=6, fig.height=6}
+pred <- prediction(fitted_mean("redlistThreat", "A"),
+                   model_data("redlistThreat", "A")$redlistThreat)
+plot(performance(pred, "tpr", "fpr"), avg="threshold",
+     main="Original specification, red list status")
+abline(a=0, b=1)
+performance(pred, "auc")@y.values[[1]]
+```
+
+```{r fig-roc-popdec, fig.width=6, fig.height=6}
+pred <- prediction(fitted_mean("popDecrease", "A"),
+                   model_data("popDecrease", "A")$popDecrease)
+plot(performance(pred, "tpr", "fpr"), avg="threshold",
+     main="Original specification, population decreasing")
+abline(a=0, b=1)
+performance(pred, "auc")@y.values[[1]]
+```
+
+## ROC, original specification against the full model
+
+```{r fig-roc-overlay, fig.width=10, fig.height=5}
+roc_overlay <- function(response, main, col){
+  d <- model_data(response, "A")
+  pA <- prediction(fitted_mean(response, "A"), d[[response]])
+  dH <- model_data(response, "H")
+  pH <- prediction(fitted_mean(response, "H"), dH[[response]])
+  plot(performance(pA, "tpr", "fpr"), avg="threshold", col='grey50', lwd=2, main=main)
+  plot(performance(pH, "tpr", "fpr"), avg="threshold", col=col, lwd=2, add=TRUE)
+  abline(a=0, b=1, lty=2)
+  legend('bottomright', lwd=2, col=c('grey50', col),
+         legend=c(sprintf("A (original)  AUC = %.3f",
+                          performance(pA, "auc")@y.values[[1]]),
+                  sprintf("H (all six)   AUC = %.3f",
+                          performance(pH, "auc")@y.values[[1]])))
+}
+
+par(mfrow=c(1,2), mar=c(4,4,3,1))
+roc_overlay("redlistThreat", "Red list status", 'red')
+panel_label("a")
+roc_overlay("popDecrease", "Population decreasing", 'blue')
+panel_label("b")
+```
+
+Adding the occurrence and range covariates raises discrimination substantially.
+Part of that rise is expected from fitting more covariates in sample.
+
+# Sport hunting coefficient across models
+
+```{r fig-coef, fig.width=9, fig.height=7.5}
+# Shorter labels than added_labels so they fit horizontally under each model;
+# the caption states that every added measure is log transformed.
+# Each label starts "A +" so B-G read as one addition to A, not cumulative.
+coef_labels <- c(A = "published\nmodel",
+                 B = "A + GBIF\nrecords",
+                 C = "A + Wikipedia\nviews",
+                 D = "A + OpenAlex\npapers",
+                 E = "A + GBIF\ndatasets",
+                 F = "A + GBIF\ncountries",
+                 G = "A + range\nsize",
+                 H = "A + all six")
+
+coef_plot <- function(response, main, col, panel){
+  keys <- paste(response, names(added), sep="_")
+  est <- sapply(keys, function(k) sumtabs[[k]]["SportHunting", "estimate"])
+  lo <- sapply(keys, function(k) sumtabs[[k]]["SportHunting", "lower"])
+  hi <- sapply(keys, function(k) sumtabs[[k]]["SportHunting", "upper"])
+  n <- length(est)
+  plot(1:n, est, pch=19, cex=1.5, col=col, xlim=c(0.5, n+0.5),
+       ylim=range(c(lo, hi)) * 1.15, xaxt='n', xlab="", las=1,
+       ylab="Sport hunting coefficient (log odds)", main=main)
+  ns <- sapply(names(added), function(m) nrow(model_data(response, m)))
+  axis(1, at=1:n, labels=FALSE)
+  mtext(paste0(names(added), "\n", coef_labels[names(added)],
+               "\nn = ", formatC(ns, big.mark=",", format="d")),
+        side=1, at=1:n, line=0.8, padj=1, cex=0.75)
+  abline(h=0, lty=2, col='grey50')
+  # separate the single-addition models (B-G) from the combined model H
+  abline(v=n-0.5, lty=3, col='grey70')
+  segments(1:n, lo, 1:n, hi, col=col, lwd=2)
+  for(i in 1:n){
+    segments(i-0.1, lo[i], i+0.1, lo[i], col=col)
+    segments(i-0.1, hi[i], i+0.1, hi[i], col=col)
+  }
+  panel_label(panel)
+}
+
+par(mfrow=c(2,1), mar=c(5.5,5,3.5,1), mgp=c(3.5,0.8,0))
+coef_plot("redlistThreat", "Threatened status", 'red', "a")
+coef_plot("popDecrease", "Decreasing population trend", 'blue', "b")
+```
+
+# AUC across models
+
+Points are the mean bootstrap AUC with a 95% interval.
+
+```{r fig-auc, fig.width=10, fig.height=6}
+auc_plot <- function(response, main, col){
+  keys <- paste(response, names(added), sep="_")
+  est <- sapply(keys, function(k) mean(aucs[[k]]))
+  lo <- sapply(keys, function(k) quantile(aucs[[k]], 0.025))
+  hi <- sapply(keys, function(k) quantile(aucs[[k]], 0.975))
+  n <- length(est)
+  plot(1:n, est, type='b', pch=19, cex=1.3, col=col, lwd=2,
+       xlim=c(0.5, n+0.5), ylim=c(0.5, 1), xaxt='n', xlab="",
+       ylab="AUC", main=main)
+  axis(1, at=1:n, labels=paste0(names(added), "\n", added_labels), las=2, cex.axis=0.7)
+  abline(h=0.5, lty=2, col='grey70')
+  segments(1:n, lo, 1:n, hi, col=col, lwd=2)
+  for(i in 1:n){
+    segments(i-0.1, lo[i], i+0.1, lo[i], col=col)
+    segments(i-0.1, hi[i], i+0.1, hi[i], col=col)
+  }
+}
+
+par(mfrow=c(1,2), mar=c(8,4,3,1))
+auc_plot("redlistThreat", "Red list status", 'red')
+panel_label("a")
+auc_plot("popDecrease", "Population decreasing", 'blue')
+panel_label("b")
+```
+
+# Summary tables
+
+Shrinkage is the reduction in the size of the sport hunting coefficient relative to
+model A, so a positive value means the coefficient moved toward zero.
+The p value is the two sided proportion of bootstrap draws on the far side of zero.
+
+```{r results-table-fn}
+results_table <- function(response){
+  keys <- paste(response, names(added), sep="_")
+  b0 <- sumtabs[[paste(response, "A", sep="_")]]["SportHunting", "estimate"]
+  rows <- lapply(names(added), function(m){
+    key <- paste(response, m, sep="_")
+    s <- sumtabs[[key]]["SportHunting",]
+    draws <- boots[[key]][, "SportHunting"]
+    p <- 2 * min(mean(draws > 0), mean(draws < 0))
+    a <- aucs[[key]]
+    data.frame(
+      Model = m,
+      Added = added_labels[[m]],
+      n = nrow(model_data(response, m)),
+      Beta = sprintf("%.3f (%.3f, %.3f)", s$estimate, s$lower, s$upper),
+      p = ifelse(p < 0.001, "< 0.001", ifelse(p < 0.01, "< 0.01", sprintf("%.3f", p))),
+      AUC = sprintf("%.3f (%.3f, %.3f)", mean(a), quantile(a, 0.025), quantile(a, 0.975)),
+      Shrinkage = ifelse(m == "A", "---",
+                         sprintf("%.1f%%", 100 * (abs(b0) - abs(s$estimate)) / abs(b0))),
+      check.names = FALSE)
+  })
+  do.call(rbind, rows)
+}
+```
+
+## Red list status
+
+```{r table-results-redlist}
+kable(results_table("redlistThreat"), row.names=FALSE,
+      col.names=c("Model", "Covariates added", "n", "Sport hunting beta (95% CI)",
+                  "p", "AUC (95% CI)", "Shrinkage"),
+      caption=paste("Sport hunting coefficient and model discrimination across",
+                    "specifications, red list status."))
+```
+
+## Population decreasing
+
+```{r table-results-popdec}
+kable(results_table("popDecrease"), row.names=FALSE,
+      col.names=c("Model", "Covariates added", "n", "Sport hunting beta (95% CI)",
+                  "p", "AUC (95% CI)", "Shrinkage"),
+      caption=paste("Sport hunting coefficient and model discrimination across",
+                    "specifications, population decreasing."))
+```
+
+# Session Information
+
+```{r session-info}
+sessionInfo()
+```
