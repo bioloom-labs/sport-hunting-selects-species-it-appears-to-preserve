@@ -224,8 +224,7 @@ Material under `Hill_2025/` is the work of Hill, Kellner and Belant and is
 redistributed here under the terms of their Zenodo deposit (reference 2 below).
 Everything else in this repository is our own. The plotting function behind
 Fig. 2 is theirs, unchanged, so that the comparison uses their calculation rather
-than a reimplementation of it. If you use their data or code, please cite both
-references below.
+than a reimplementation of it.
 
 ## References
 
