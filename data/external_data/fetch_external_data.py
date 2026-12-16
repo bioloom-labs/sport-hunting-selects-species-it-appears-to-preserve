@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fetch external species data (GBIF, IUCN, OpenAlex, Wikipedia) and write four
-per-source cache CSVs plus one full merged table.
+per-source cache CSVs plus one full merged table; optionally rebuild the range-size
+table from the IUCN range polygons.
 
 Reads ``Hill_2025/SportHuntingDataset_Oct6.csv`` and writes (overwriting):
 
@@ -8,22 +9,26 @@ Reads ``Hill_2025/SportHuntingDataset_Oct6.csv`` and writes (overwriting):
     data/external_data/iucn_cache.csv
     data/external_data/openalex_cache.csv
     data/external_data/wiki_cache.csv
+    data/external_data/range_sizes_hunting.csv   (only with --range-shapefiles)
     data/SportHuntingDataset_with_external.csv   (full merged table)
 
 The four caches are keyed on the unique ``PhylogenyName`` values and written
 incrementally (flushed after every species), so a crash or Ctrl-C leaves
 partial-but-valid caches behind. The full table is built once at the end by
-joining all four caches -- plus a static, user-supplied range-size table
-(``range_sizes_hunting.csv``; NOT fetched, contributes ``matched_name`` /
-``area_km2`` / ``introduced``) -- onto EVERY row of the SportHunting dataset by
-``PhylogenyName``. Every base row and column is kept and all external columns are
-appended; nothing is dropped. Rows with no match (including blank
-``PhylogenyName``) keep their base columns with blank external columns.
+joining all four caches -- plus the range-size table (``range_sizes_hunting.csv``;
+contributes ``matched_name`` / ``area_km2`` / ``introduced``) -- onto EVERY row of
+the SportHunting dataset by ``PhylogenyName``. Every base row and column is kept
+and all external columns are appended; nothing is dropped. Rows with no match
+(including blank ``PhylogenyName``) keep their base columns with blank external
+columns.
+
+``--range-shapefiles DIR`` rebuilds the range-size table from the IUCN mammal
+shapefiles (needs geopandas); otherwise the existing table is used.
 
 Usage:
     IUCN_TOKEN=<your-token> CONTACT_EMAIL=<your-address> python fetch_external_data.py \\
-        [--workers N] [--full-out PATH] [--range-csv PATH] [--resume] \\
-        [--skip-openalex] [--refill-openalex]
+        [--workers N] [--full-out PATH] [--range-csv PATH] [--range-shapefiles DIR] \\
+        [--resume] [--skip-openalex] [--refill-openalex] [--rebuild-full]
 
 Without ``IUCN_TOKEN`` the IUCN columns are written as blanks.
 With ``--workers N`` (default 8) up to N species are processed in parallel.
@@ -65,9 +70,7 @@ WIKI_OUT = HERE / "wiki_cache.csv"
 # four sources' external columns, joined on PhylogenyName. Nothing dropped.
 FULL_OUT = HERE.parent / "SportHuntingDataset_with_external.csv"
 
-# Static, user-supplied range-size table (NOT fetched): left-joined into the full
-# table on PhylogenyName. Its non-key columns (matched_name, area_km2, introduced)
-# are appended as-is.
+# Range-size table, left-joined into the full table on PhylogenyName.
 RANGE_CSV = HERE / "range_sizes_hunting.csv"
 
 # Cache schemas (single source of truth, shared by the cache writers and the full
@@ -407,9 +410,121 @@ def openalex_record(species: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Geographic range area (IUCN Mammals shapefiles, Red List version 2025-2)
+# ---------------------------------------------------------------------------
+RANGE_SHAPEFILES = ("MAMMALS_part1.shp", "MAMMALS_part2.shp")
+RANGE_CRS = 8857                  # Equal Earth
+RANGE_FIELDS = [SPECIES_COL, "matched_name", "area_km2", "introduced"]
+
+# PhylogenyName -> IUCN name, where the two differ
+RANGE_NAME_FIXES = {
+    "Proteles cristata": "Proteles cristatus",
+    "Neovison vison": "Neogale vison",
+    "Nycticebus pygmaeus": "Xanthonycticebus pygmaeus",
+    "Berylmys bowersi": "Berylmys bowersii",
+    "Bunomys fratrorum": "Frateromys fratrorum",
+    "Canis adustus": "Lupulella adustus",
+    "Canis mesomelas": "Lupulella mesomelas",
+    "Chinchilla lanigera": "Chinchilla laniger",
+    "Dactylonax palpator": "Dactylopsila palpator",
+    "Emballonura atrata": "Paremballonura atrata",
+    "Eptesicus andinus": "Neoeptesicus andinus",
+    "Limnogale mergulus": "Microgale mergulus",
+    "Molossops aequatorianus": "Cabreramops aequatorianus",
+    "Mustela frenata": "Neogale frenata",
+    "Mustela africana": "Neogale africana",
+    "Pseudomys fieldi": "Pseudomys gouldii",
+    "Herpestes fuscus": "Urva fusca",
+    "Herpestes brachyurus": "Urva brachyura",
+    "Herpestes edwardsii": "Urva edwardsii",
+    "Herpestes semitorquatus": "Urva semitorquata",
+    "Herpestes javanicus": "Urva javanica",
+    "Herpestes naso": "Xenogale naso",
+    "Herpestes smithii": "Urva smithii",
+    "Herpestes urva": "Urva urva",
+    "Herpestes vitticollis": "Urva vitticolla",
+    "Capricornis sumatraensis thar": "Capricornis sumatraensis",
+    "Capricornis milneedwardsii": "Capricornis sumatraensis",
+    "Capricornis thar": "Capricornis sumatraensis",
+    "Paruromys dominator": "Taeromys dominator",
+    "Saguinus geoffroyi": "Oedipomidas geoffroyi",
+    "Saguinus labiatus": "Tamarinus labiatus",
+    "Saguinus leucopus": "Oedipomidas leucopus",
+    "Saguinus oedipus": "Oedipomidas oedipus",
+    "Saguinus inustus": "Tamarinus inustus",
+    "Thylogale lanatus": "Thylogale lanata",
+    "Sapajus macrocephalus": "Sapajus apella",
+    "Xerus erythropus": "Euxerus erythropus",
+    "Genetta maculata": "Genetta fieldiana",
+}
+
+
+def species_range(polys) -> tuple[float | None, bool]:
+    """Return (area_km2, introduced) for one species' polygons."""
+    import shapely
+
+    introduced = bool((polys["origin"] == 3).any())
+    geoms = polys.geometry
+    if not geoms.is_valid.all():
+        geoms = geoms.make_valid()
+    try:
+        merged = shapely.union_all(geoms.values)
+    except Exception:
+        try:
+            merged = shapely.union_all(geoms.make_valid().values)
+        except Exception:
+            print(f"  ! range union failed: {polys['sci_name'].iloc[0]}",
+                  file=sys.stderr)
+            return None, introduced
+    if merged.is_empty:
+        return None, introduced
+    return merged.area / 1e6, introduced
+
+
+def build_range_table(shapefile_dir: Path, species_list: list[str],
+                      out_path: Path = RANGE_CSV) -> None:
+    """Write the range area of each species, computed from the IUCN shapefiles."""
+    import geopandas as gpd
+    import pandas as pd
+
+    parts = [gpd.read_file(shapefile_dir / f) for f in RANGE_SHAPEFILES]
+    mammals = pd.concat(parts, ignore_index=True)
+    # extant; native, reintroduced or introduced
+    kept = mammals[(mammals["presence"] == 1) & mammals["origin"].isin([1, 2, 3])]
+    kept = kept[["sci_name", "origin", "geometry"]].copy()
+    kept["geometry"] = kept.geometry.make_valid()
+    kept = kept.to_crs(RANGE_CRS)
+
+    wanted = {RANGE_NAME_FIXES.get(sp, sp) for sp in species_list}
+    ranges: dict[str, tuple[float | None, bool]] = {}
+    groups = kept[kept["sci_name"].isin(wanted)].groupby("sci_name", sort=False)
+    for i, (name, polys) in enumerate(groups, 1):
+        ranges[name] = species_range(polys)
+        if i % 50 == 0:
+            print(f"  ranges: {i} of {groups.ngroups} species done")
+
+    n_area = 0
+    with open(out_path, "w", newline="", encoding="utf-8") as fp:
+        writer = csv.DictWriter(fp, fieldnames=RANGE_FIELDS)
+        writer.writeheader()
+        for sp in species_list:
+            matched = RANGE_NAME_FIXES.get(sp, sp)
+            area, introduced = ranges.get(matched, (None, None))
+            n_area += area is not None
+            writer.writerow({
+                SPECIES_COL: sp,
+                "matched_name": matched,
+                "area_km2": "NA" if area is None else format(area, ".15g"),
+                "introduced": "NA" if introduced is None else int(introduced),
+            })
+    print(f"Wrote {out_path} ({n_area} of {len(species_list)} species with a "
+          f"range area).")
+
+
+# ---------------------------------------------------------------------------
 # Wikipedia pageviews (English, all-access, last full 12 months)
 # ---------------------------------------------------------------------------
-# Ported from fetch_wiki_views.R. The pageviews API counts views for the EXACT
+# The pageviews API counts views for the EXACT
 # title requested and does NOT follow redirects. Scientific names are usually
 # redirects to a common-name article (e.g. "Sus scrofa" -> "Wild boar"), so
 # fetching the binomial directly misses the bulk of the views and undercounts by
@@ -419,8 +534,7 @@ def openalex_record(species: str) -> dict:
 # (wiki_match_type) and a link (wiki_url) so fuzzy/unmatched rows can be reviewed.
 WIKI_PROJECT = "en.wikipedia"   # English Wikipedia (usual proxy for "global" views)
 # Agent filter: "user" estimates human traffic (excludes bots/spiders);
-# "all-agents" includes everything. This changes totals. fetch_wiki_views.R uses
-# "user"; set to "all-agents" to reproduce this script's previous behaviour.
+# "all-agents" includes everything. This changes totals.
 WIKI_AGENT_FILTER = "user"
 WIKI_RESOLVE_REDIRECTS = True   # follow redirects (scientific name -> common name)
 WIKI_FUZZY_MATCH = True         # full-text-search fallback for typos / renamed taxa
@@ -569,8 +683,7 @@ def wiki_record(species: str) -> dict:
     # Last 12 full calendar months, monthly granularity (current month excluded).
     end = datetime.utcnow().replace(day=1)
     start = (end - timedelta(days=370)).replace(day=1)
-    # For an unmatched ("none") name, count the binomial as given (-> 0 if absent),
-    # mirroring the R script.
+    # For an unmatched ("none") name, count the binomial as given (-> 0 if absent).
     views = wiki_pageviews_sum(title or species, start, end)
     out["wiki_views_annual"] = "" if views is None else views
     return out
@@ -647,8 +760,12 @@ def main() -> None:
     )
     parser.add_argument(
         "--range-csv", default=str(RANGE_CSV),
-        help=f"Static custom range-size table to left-join into the full CSV "
-             f"(not fetched); default: {RANGE_CSV.name}.",
+        help=f"Range-size table to left-join into the full CSV (and to write when "
+             f"--range-shapefiles is given); default: {RANGE_CSV.name}.",
+    )
+    parser.add_argument(
+        "--range-shapefiles", metavar="DIR",
+        help="Folder with the IUCN mammal shapefiles; rebuilds the range-size table.",
     )
     parser.add_argument(
         "--resume", action="store_true",
@@ -684,6 +801,10 @@ def main() -> None:
     if not IUCN_TOKEN:
         print("Warning: IUCN_TOKEN env var not set; iucn_cache.csv will be blank.",
               file=sys.stderr)
+
+    if args.range_shapefiles:
+        build_range_table(Path(args.range_shapefiles), species_list,
+                          Path(args.range_csv))
 
     if args.rebuild_full:
         full_out = Path(args.full_out)

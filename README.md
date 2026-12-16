@@ -48,12 +48,12 @@ the published Fig. 1 with use as clothing in place of sport hunting.
 ├── data/
 │   ├── SportHuntingDataset_with_external.csv   archived species table with the six measures joined on
 │   └── external_data/                          raw retrieved data and the script that retrieved it
-│       ├── fetch_external_data.py              queries GBIF, OpenAlex, Wikipedia and IUCN; builds the merged table
+│       ├── fetch_external_data.py              queries GBIF, OpenAlex, Wikipedia and IUCN; computes range areas; builds the merged table
 │       ├── gbif_cache.csv                      GBIF records, datasets and countries per species
 │       ├── openalex_cache.csv                  OpenAlex publication counts per species
 │       ├── wiki_cache.csv                      matched Wikipedia article and annual page views per species
 │       ├── iucn_cache.csv                      IUCN API fields (retrieved, not used in any model)
-│       └── range_sizes_hunting.csv             geographic range areas (static input, not retrieved)
+│       └── range_sizes_hunting.csv             geographic range areas, computed from IUCN range maps
 ├── models/                                     cached bootstrap draws (see Caching)
 │   ├── bootstrap_<A-H>_redlist.csv             models A–H, threatened status
 │   ├── bootstrap_<A-H>_popdec.csv              models A–H, decreasing population trend
@@ -153,11 +153,20 @@ Missing counts are out of the 1,677 species in the phylogeny, and are what makes
 the model sample sizes differ. GBIF gaps are names that did not resolve to a
 taxon key.
 
-`area_km2` was **not** retrieved by the script. It comes from
-`data/external_data/range_sizes_hunting.csv`, a static table matched to the
-dataset by name, and carries an `introduced` flag; range areas appear to include
-introduced range, so species established outside their native range have larger
-values than their native range alone would give.
+`area_km2` is not retrieved from an API. It comes from
+`data/external_data/range_sizes_hunting.csv`, which the same script computes
+from the IUCN mammal range shapefiles (the full Mammals dataset, Red List
+version 2025-2, downloaded 24 February 2026 and used as supplied)
+when run with `--range-shapefiles <folder>`; this step needs `geopandas`.
+Polygons where the species is extant and native, reintroduced or introduced are
+kept, projected to Equal Earth (EPSG:8857) and merged per species before the
+area is taken. Names that differ between the phylogeny and the IUCN taxonomy
+are matched through a manual synonym list in the script. Because introduced
+polygons are included, species established outside their native range have
+larger values than their native range alone would give; the `introduced` column
+flags them. The IUCN licence does not allow the shapefiles to be redistributed,
+so they are not included here and must be downloaded from the IUCN Red List
+spatial data portal.
 
 Wikipedia counts required resolving each binomial to an article first: the
 pageviews API counts the exact title requested and does not follow redirects, and
@@ -200,6 +209,10 @@ an interrupted run from the existing caches. OpenAlex enforces a daily request
 budget, so `--skip-openalex` finishes the other sources first and
 `--refill-openalex` fills the gaps once the budget resets. `--rebuild-full`
 rebuilds the merged table from the caches without retrieving anything.
+`--range-shapefiles <folder>` recomputes `range_sizes_hunting.csv` from the IUCN
+shapefiles (`MAMMALS_part1.shp` and `MAMMALS_part2.shp`) before the rest runs;
+combined with `--rebuild-full` it updates only the range areas and the merged
+table.
 
 ## Notes and limitations
 
